@@ -91,6 +91,41 @@ uv run vault-mcp
 
 The server starts on port 8420 by default. It serves MCP over Streamable HTTP at `/mcp/`.
 
+## Start Server Script (experimental)
+
+```bash
+# Install uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Install dependencies
+uv sync
+
+# Generate secrets (writes to .env, gitignored)
+./scripts/generate_secrets.sh
+
+# Start the server on port 3001
+./scripts/start-server.sh
+```
+
+### Manual Verify with Curl
+
+```bash
+source .env
+
+# Get a bearer token
+TOKEN=$(curl -s -X POST http://localhost:3001/oauth/token \
+  -d "grant_type=client_credentials" \
+  -d "client_id=$VAULT_OAUTH_CLIENT_ID" \
+  -d "client_secret=$VAULT_OAUTH_CLIENT_SECRET" | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
+# List available tools
+curl -s -X POST http://localhost:3001/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
 ## Configuration
 
 All configuration is via environment variables:
@@ -99,11 +134,14 @@ All configuration is via environment variables:
 |----------|----------|---------|-------------|
 | `VAULT_PATH` | Yes | `~/Obsidian/MyVault` | Absolute path to your Obsidian vault directory |
 | `VAULT_MCP_TOKEN` | Yes | (none) | 256-bit bearer token for authenticating MCP requests |
+| `VAULT_OAUTH_CLIENT_SECRET` | Yes | (none) | OAuth 2.0 client secret for Claude integration |
 | `VAULT_MCP_PORT` | No | `8420` | Port the HTTP server listens on |
 | `VAULT_OAUTH_CLIENT_ID` | No | `vault-mcp-client` | OAuth 2.0 client ID for Claude integration |
-| `VAULT_OAUTH_CLIENT_SECRET` | Yes | (none) | OAuth 2.0 client secret for Claude integration |
+| `VAULT_MCP_ALLOWED_HOSTS` | No | (none) | Comma-separated extra allowed `Host` headers for DNS rebinding protection. Required when connecting from remote clients (Claude web, MCPJam, etc). Example: `agentbrain.mcpnative.dev,vault-mcp.example.com` |
 
-Generate tokens with: `python -c "import secrets; print(secrets.token_hex(32))"`
+Generate tokens with: `python3 -c "import secrets; print(secrets.token_hex(32))"`
+
+See `.env.template` for a ready-to-copy configuration file.
 
 ## Connecting to Claude
 
@@ -230,6 +268,118 @@ scripts/
     setup-tunnel.sh         # Interactive Cloudflare Tunnel setup
     launchd/                # macOS launchd plist templates
 ```
+
+## VPS Setup With Cloudflare Origin TLS + Caddy Reverse Proxy
+
+This is an alternative to the Cloudflare Tunnel flow above. In this setup, the MCP server runs on a VPS, Cloudflare proxies a public hostname such as `your-mcp-server.dev`, Caddy terminates TLS with a Cloudflare Origin Certificate, and Caddy reverse-proxies requests to the local MCP server on `VAULT_MCP_PORT`. No Cloudflare Tunnel is required.
+
+These steps assume Ubuntu 24.04 on the VPS. Expose only ports `80` and `443` publicly. Do not open `VAULT_MCP_PORT` to the internet.
+
+### 1. Prepare the VPS
+
+- Point `your-mcp-server.dev` at your VPS in Cloudflare DNS
+- Turn on the Cloudflare proxy for that record (orange cloud)
+- In the Cloudflare dashboard, set **SSL/TLS** mode to **Full (Strict)**
+
+### 2. Install Caddy
+
+```bash
+sudo apt update
+sudo apt install -y debian-keyring debian-archive-keyring curl
+
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | \
+  sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | \
+  sudo tee /etc/apt/sources.list.d/caddy-stable.list
+
+sudo apt update
+sudo apt install -y caddy
+caddy version
+```
+
+### 3. Create and install a Cloudflare Origin Certificate
+
+Generate the certificate in the Cloudflare dashboard under **SSL/TLS > Origin Server > Create Certificate**.
+
+```bash
+sudo mkdir -p /etc/your-mcp-server/tls
+sudo cp cert.pem key.pem /etc/your-mcp-server/tls/
+sudo chmod 750 /etc/your-mcp-server/tls
+sudo chmod 640 /etc/your-mcp-server/tls/cert.pem
+sudo chmod 600 /etc/your-mcp-server/tls/key.pem
+```
+
+### 4. Configure Caddy
+
+Edit `/etc/caddy/Caddyfile`:
+
+```caddyfile
+your-mcp-server.dev {
+    tls /etc/your-mcp-server/tls/cert.pem /etc/your-mcp-server/tls/key.pem
+    reverse_proxy localhost:8420
+}
+
+:80 {
+    redir https://{host}{uri}
+}
+```
+
+If you use a different local port, replace `8420` with the value you set for `VAULT_MCP_PORT`.
+
+Apply the config and verify Caddy is healthy:
+
+```bash
+sudo systemctl restart caddy
+sudo systemctl status caddy --no-pager
+```
+
+Live logs:
+
+```bash
+journalctl -u caddy -f
+```
+
+### 5. Allow the public hostname in the server
+
+The MCP library enables DNS rebinding protection, so you must add your public hostname to `allowed_hosts` in `src/obsidian_vault_mcp/server.py`:
+
+```python
+allowed_hosts=[
+    "127.0.0.1:*",
+    "localhost:*",
+    "[::1]:*",
+    "your-mcp-server.dev",
+]
+```
+
+### 6. Start obsidian-web-mcp on the VPS
+
+Use the same environment variables described in [Configuration](#configuration), then start the server on the local port Caddy proxies to:
+
+```bash
+export VAULT_MCP_PORT=8420
+uv run vault-mcp
+```
+
+If you run the service under `systemd`, keep `VAULT_MCP_PORT` aligned with the `reverse_proxy` target in the Caddyfile.
+
+### 7. Verify the deployment
+
+From the VPS, confirm the local server is responding:
+
+```bash
+curl -s http://localhost:8420/.well-known/oauth-authorization-server
+```
+
+Then confirm the public HTTPS endpoint works through Cloudflare and Caddy:
+
+```bash
+curl -I https://your-mcp-server.dev
+curl -s https://your-mcp-server.dev/.well-known/oauth-authorization-server
+```
+
+When you add the integration in Claude, use `https://your-mcp-server.dev` as the server URL.
 
 ## License
 
