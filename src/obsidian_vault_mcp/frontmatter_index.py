@@ -23,40 +23,69 @@ class FrontmatterIndex:
         self._observer: Observer | None = None
         self._debounce_timer: threading.Timer | None = None
         self._pending_paths: set[str] = set()
+        self._started = False
 
     def start(self) -> None:
         """Walk all .md files, parse frontmatter, and start watching for changes."""
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+
         t0 = time.monotonic()
         count = 0
+        new_index: dict[str, dict] = {}
+        observer: Observer | None = None
 
-        for md_path in config.VAULT_PATH.rglob("*.md"):
-            if self._is_excluded(md_path):
-                continue
-            rel = str(md_path.relative_to(config.VAULT_PATH))
-            fm = self._parse_frontmatter(md_path)
-            if fm is not None:
-                self._index[rel] = fm
-                count += 1
+        try:
+            for md_path in config.VAULT_PATH.rglob("*.md"):
+                if self._is_excluded(md_path):
+                    continue
+                rel = str(md_path.relative_to(config.VAULT_PATH))
+                fm = self._parse_frontmatter(md_path)
+                if fm is not None:
+                    new_index[rel] = fm
+                    count += 1
 
-        elapsed = time.monotonic() - t0
-        logger.info(
-            "Frontmatter index built: %d files in %.2f seconds", count, elapsed
-        )
+            observer = Observer()
+            handler = _VaultEventHandler(self)
+            observer.schedule(handler, str(config.VAULT_PATH), recursive=True)
+            observer.start()
 
-        self._observer = Observer()
-        handler = _VaultEventHandler(self)
-        self._observer.schedule(handler, str(config.VAULT_PATH), recursive=True)
-        self._observer.start()
+            with self._lock:
+                self._index = new_index
+                self._observer = observer
+
+            elapsed = time.monotonic() - t0
+            logger.info(
+                "Frontmatter index built: %d files in %.2f seconds", count, elapsed
+            )
+        except Exception:
+            if observer is not None:
+                observer.stop()
+                observer.join()
+            with self._lock:
+                self._started = False
+                self._observer = None
+            raise
 
     def stop(self) -> None:
         """Stop the filesystem observer and cancel any pending debounce."""
-        if self._debounce_timer is not None:
-            self._debounce_timer.cancel()
+        with self._lock:
+            if not self._started:
+                return
+            self._started = False
+            debounce_timer = self._debounce_timer
+            observer = self._observer
             self._debounce_timer = None
-        if self._observer is not None:
-            self._observer.stop()
-            self._observer.join()
             self._observer = None
+            self._pending_paths.clear()
+
+        if debounce_timer is not None:
+            debounce_timer.cancel()
+        if observer is not None:
+            observer.stop()
+            observer.join()
 
     @property
     def file_count(self) -> int:

@@ -7,7 +7,6 @@ Designed to run behind Cloudflare Tunnel for secure remote access.
 import json
 import logging
 import sys
-from contextlib import asynccontextmanager
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -21,13 +20,15 @@ logger = logging.getLogger(__name__)
 frontmatter_index = FrontmatterIndex()
 
 
-@asynccontextmanager
-async def lifespan(server):
-    """Start frontmatter index on server startup, stop on shutdown."""
+def _start_process_resources() -> None:
+    """Start process-scoped resources before serving requests."""
     logger.info(f"Starting vault MCP server. Vault: {VAULT_PATH}")
     frontmatter_index.start()
     logger.info(f"Frontmatter index built: {frontmatter_index.file_count} files indexed")
-    yield {"frontmatter_index": frontmatter_index}
+
+
+def _stop_process_resources() -> None:
+    """Stop process-scoped resources on server shutdown."""
     frontmatter_index.stop()
     logger.info("Vault MCP server shut down.")
 
@@ -37,7 +38,6 @@ mcp = FastMCP(
     "obsidian_web_mcp",
     stateless_http=True,
     json_response=True,
-    lifespan=lifespan,
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[
@@ -213,8 +213,20 @@ def main():
 
         app.add_middleware(BearerAuthMiddleware)
         logger.info(f"Starting server on port {VAULT_MCP_PORT} with bearer auth + OAuth")
+    except Exception as e:
+        logger.warning(f"Could not build app ({e}), falling back to mcp.run()")
+        logger.warning("Auth will NOT be enforced in this mode")
+        _start_process_resources()
+        try:
+            mcp.run(transport="streamable-http", port=VAULT_MCP_PORT)
+        finally:
+            _stop_process_resources()
+        return
 
-        import uvicorn
+    import uvicorn
+
+    _start_process_resources()
+    try:
         uvicorn.run(
             app,
             host="0.0.0.0",
@@ -223,10 +235,8 @@ def main():
             proxy_headers=True,
             forwarded_allow_ips="*",
         )
-    except Exception as e:
-        logger.warning(f"Could not build app ({e}), falling back to mcp.run()")
-        logger.warning("Auth will NOT be enforced in this mode")
-        mcp.run(transport="streamable-http", port=VAULT_MCP_PORT)
+    finally:
+        _stop_process_resources()
 
 
 if __name__ == "__main__":
