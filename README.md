@@ -33,6 +33,8 @@ Your vault files never leave your machine. Cloudflare Tunnel creates an outbound
 
 Obsidian and the MCP server both operate on the same directory of markdown files. The server uses atomic writes (write-to-temp-then-rename) so Obsidian Sync and the server never conflict.
 
+The frontmatter index is built once when the server process starts and stays resident for the lifetime of the process. Stateless MCP HTTP requests reuse that in-memory index; they do not rebuild it per request or per session.
+
 ## Security Model
 
 This is a server that provides network access to your personal notes. Security is not optional.
@@ -231,7 +233,9 @@ The server coexists with Obsidian Sync (or any file-based sync mechanism) withou
 
 - Obsidian never sees a half-written file
 - If Sync and the MCP server write to the same file simultaneously, the last write wins (standard filesystem semantics) but neither write is corrupted
-- The frontmatter index watches for filesystem changes via `watchdog` and updates automatically when Sync brings in new files
+- The frontmatter index watches for filesystem changes via `watchdog` and updates automatically when Sync, Obsidian, or MCP writes add, modify, or delete markdown files
+
+On large vaults or low-CPU hosts, the initial process startup can still spend noticeable time building the first frontmatter snapshot. That work now happens only at server boot, not on each MCP request.
 
 ## Development
 

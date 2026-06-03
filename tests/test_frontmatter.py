@@ -21,6 +21,33 @@ def test_index_builds_on_startup(index, vault_dir):
     # no-frontmatter.md may or may not be in index (no frontmatter to parse)
 
 
+def test_start_is_idempotent(vault_dir, monkeypatch):
+    """Calling start() twice should not create duplicate observers."""
+    idx = FrontmatterIndex()
+    starts = []
+
+    class DummyObserver:
+        def schedule(self, *args, **kwargs):
+            return None
+
+        def start(self):
+            starts.append("observer-start")
+
+        def stop(self):
+            return None
+
+        def join(self):
+            return None
+
+    monkeypatch.setattr("obsidian_vault_mcp.frontmatter_index.Observer", DummyObserver)
+
+    idx.start()
+    idx.start()
+
+    assert starts == ["observer-start"]
+    idx.stop()
+
+
 def test_search_exact_match(index, vault_dir):
     """Search for field=status, value=active, match_type=exact."""
     results = index.search_by_field("status", "active", "exact")
@@ -72,3 +99,51 @@ def test_frontmatter_merge(vault_dir):
     assert post2.metadata["status"] == "active"  # preserved
     assert post2.metadata["new_field"] == "new_value"  # added
     assert original_body.strip() in post2.content  # body preserved
+
+
+def test_index_updates_after_file_modify(index, vault_dir):
+    """A modified file should be reflected after flushing pending changes."""
+    note = vault_dir / "test-note.md"
+    note.write_text(
+        "---\nstatus: archived\ntype: note\n---\n\nUpdated body.\n",
+        encoding="utf-8",
+    )
+
+    with index._lock:
+        index._pending_paths.add(str(note))
+
+    index._flush_pending()
+
+    results = index.search_by_field("status", "archived", "exact")
+    assert any(item["path"] == "test-note.md" for item in results)
+
+
+def test_index_updates_after_file_create(index, vault_dir):
+    """A created file should be indexed after flushing pending changes."""
+    note = vault_dir / "created-note.md"
+    note.write_text(
+        "---\nstatus: active\ntype: scratch\n---\n\nCreated after startup.\n",
+        encoding="utf-8",
+    )
+
+    with index._lock:
+        index._pending_paths.add(str(note))
+
+    index._flush_pending()
+
+    results = index.search_by_field("type", "scratch", "exact")
+    assert any(item["path"] == "created-note.md" for item in results)
+
+
+def test_index_updates_after_file_delete(index, vault_dir):
+    """A deleted file should be removed after flushing pending changes."""
+    note = vault_dir / "test-note.md"
+    note.unlink()
+
+    with index._lock:
+        index._pending_paths.add(str(note))
+
+    index._flush_pending()
+
+    results = index.search_by_field("status", "active", "exact")
+    assert all(item["path"] != "test-note.md" for item in results)
